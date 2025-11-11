@@ -1,0 +1,29 @@
+# Web Framework
+fastapi==0.115.0
+uvicorn[standard]==0.30.0
+
+# Google Gemini SDK
+google-genai==0.2.0
+
+# MongoDB Async Driver
+motor==3.4.0
+pymongo==4.7.2
+
+# Data Validation
+pydantic==2.9.0
+pydantic-settings==2.3.3
+
+# Environment Variables
+python-dotenv==1.0.1
+
+# Async HTTP requests (若 Gemini 或推薦系統使用)
+httpx==0.27.0
+
+# Machine Learning / NLP (若在 analysis.py 或 tagger.py 用到)
+scikit-learn==1.5.2
+numpy==1.26.4
+pandas==2.2.3
+
+# Optional utilities
+tqdm==4.66.5
+orjson==3.10.7

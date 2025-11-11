@@ -1,0 +1,205 @@
+import os
+from fastapi import FastAPI, HTTPException
+from google import genai
+from pydantic import ValidationError
+from typing import List
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
+from .schemas import ModerateIn, ModerateOut, SummarizeIn, SummarizeOut
+from .moderation import run_moderation
+from .summarizer import run_summarize
+
+app = FastAPI(title="Gemini 2.5 - Moderation & Mindmap Summarizer", version="1.0.0")
+
+# 初始化 Gemini Client
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
+# 模型(環境變數可覆蓋)
+MODEL_PRO = os.getenv("MODEL_MODERATE", "gemini-2.0-flash-exp")
+MODEL_SUM = os.getenv("MODEL_SUMMARIZE", "gemini-2.0-flash-exp")
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+@app.post("/moderate/text", response_model=ModerateOut)
+async def moderate_text(body: ModerateIn):
+    try:
+        return await run_moderation(client, MODEL_PRO, body)
+    except Exception as e:
+        raise HTTPException(500, f"moderation error: {e}")
+
+@app.post("/summarize/comments", response_model=SummarizeOut)
+async def summarize_comments(body: SummarizeIn):
+    """原始版本:不過濾直接摘要"""
+    try:
+        if not body.comments:
+            raise HTTPException(status_code=422, detail="comments is required")
+
+        data = run_summarize(
+            client=client,
+            comments=body.comments,
+            topic=body.topic,
+            model=MODEL_SUM,
+            temperature=0.2
+        )
+        
+        if "error" in data:
+            raise HTTPException(status_code=422, detail=data["error"])
+        
+        return SummarizeOut(**data)
+    
+    except ValidationError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"summarize error: {e}")
+
+
+@app.post("/summarize/comments/safe", response_model=dict)
+async def summarize_comments_with_moderation(body: SummarizeIn):
+    """新版本:先過濾不當留言再摘要"""
+    try:
+        if not body.comments:
+            raise HTTPException(status_code=422, detail="comments is required")
+
+        # 第一步:審查每則留言
+        filtered_comments = []
+        blocked_comments = []
+        moderation_results = []
+        
+        for comment in body.comments:
+            result = await run_moderation(
+                client, 
+                MODEL_PRO, 
+                ModerateIn(text=comment, context="親子平台留言")
+            )
+            
+            moderation_results.append({
+                "text": comment,
+                "action": result.action,
+                "risk": result.overall_risk
+            })
+            
+            # 只保留 allow 和 warn 的留言
+            if result.action == "allow":
+                filtered_comments.append(comment)
+            elif result.action == "warn":
+                # warn 的留言可以選擇:
+                # 方案 1: 保留原文
+                filtered_comments.append(comment)
+                # 方案 2: 使用建議改寫
+                # filtered_comments.append(result.suggested_rewrite or comment)
+            else:  # block
+                blocked_comments.append({
+                    "original": comment,
+                    "reason": result.harms[0].rationale if result.harms else "不當內容"
+                })
+
+        # 第二步:對過濾後的留言做摘要
+        if not filtered_comments:
+            return {
+                "summary": None,
+                "message": "所有留言都被過濾,無法生成摘要",
+                "total_comments": len(body.comments),
+                "filtered_count": len(filtered_comments),
+                "blocked_count": len(blocked_comments),
+                "blocked_comments": blocked_comments
+            }
+        
+        data = run_summarize(
+            client=client,
+            comments=filtered_comments,
+            topic=body.topic,
+            model=MODEL_SUM,
+            temperature=0.2
+        )
+        
+        if "error" in data:
+            raise HTTPException(status_code=422, detail=data["error"])
+        
+        # 返回摘要 + 審查統計
+        return {
+            "summary": SummarizeOut(**data).dict(),
+            "moderation_stats": {
+                "total_comments": len(body.comments),
+                "filtered_count": len(filtered_comments),
+                "blocked_count": len(blocked_comments),
+                "blocked_comments": blocked_comments[:5]  # 只顯示前5則
+            }
+        }
+    
+    except ValidationError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"summarize error: {e}")
+
+
+@app.post("/summarize/comments/batch", response_model=dict)
+async def summarize_comments_batch_moderation(body: SummarizeIn):
+    """最佳化版本:批次審查 + 異步處理"""
+    import asyncio
+    
+    try:
+        if not body.comments:
+            raise HTTPException(status_code=422, detail="comments is required")
+
+        # 批次審查所有留言 (平行處理)
+        async def check_comment(comment: str):
+            result = await run_moderation(
+                client, 
+                MODEL_PRO, 
+                ModerateIn(text=comment, context="親子平台留言")
+            )
+            return {
+                "text": comment,
+                "action": result.action,
+                "risk": result.overall_risk,
+                "moderation": result
+            }
+        
+        # 平行處理所有留言的審查
+        results = await asyncio.gather(*[check_comment(c) for c in body.comments])
+        
+        # 過濾結果
+        filtered_comments = [
+            r["text"] for r in results 
+            if r["action"] in ["allow", "warn"]
+        ]
+        
+        blocked_count = sum(1 for r in results if r["action"] == "block")
+        
+        if not filtered_comments:
+            return {
+                "summary": None,
+                "message": "所有留言都被過濾",
+                "total_comments": len(body.comments),
+                "filtered_count": 0,
+                "blocked_count": blocked_count
+            }
+        
+        # 生成摘要
+        data = run_summarize(
+            client=client,
+            comments=filtered_comments,
+            topic=body.topic,
+            model=MODEL_SUM,
+            temperature=0.2
+        )
+        
+        return {
+            "summary": SummarizeOut(**data).dict(),
+            "moderation_stats": {
+                "total_comments": len(body.comments),
+                "filtered_count": len(filtered_comments),
+                "blocked_count": blocked_count,
+                "pass_rate": f"{len(filtered_comments)/len(body.comments)*100:.1f}%"
+            }
+        }
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"summarize error: {e}")
